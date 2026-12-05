@@ -31,3 +31,4 @@
 2026-12-01T14:30:36Z | daily | lms-backup-daily-20261201T142940Z.tgz | 691898777 bytes | sha256 5981dbed74590cdcfc78662adb707fdccbb8334e131a8f48c9e3aa29589488dd | s3=ok | https://github.com/sergey-olshansky/tutor-infra/actions/runs/46667961237
 2026-12-02T20:17:55Z | daily | lms-backup-daily-20261202T201659Z.tgz | 697364004 bytes | sha256 d40f7b948970dc14540ab4d479a99230dc81b88826fc69513ecf3e2d3843ce19 | s3=ok | https://github.com/sergey-olshansky/tutor-infra/actions/runs/46961495704
 2026-12-03T23:57:17Z | daily | lms-backup-daily-20261203T235614Z.tgz | 705431067 bytes | sha256 fae57111b744962e0da14da646dd4f509307180f0d48c8490b6cd2ef6b8347dc | s3=ok | https://github.com/sergey-olshansky/tutor-infra/actions/runs/47231798213
+2026-12-05T06:14:50Z | daily | lms-backup-daily-20261205T061340Z.tgz | 720698513 bytes | sha256 99b35266af9d0ecc57cd992a528b674012473edea20d2e67baaa81c0874ea8b7 | s3=ok | https://github.com/sergey-olshansky/tutor-infra/actions/runs/47487786746
