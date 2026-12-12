@@ -16,6 +16,10 @@ on:
         description: "Full accepted preprod LMS SHA for tree equivalence"
         required: false
         type: string
+      inspection_run:
+        description: "Successful main inspection run for a published image whose original inspection failed"
+        required: false
+        type: string
       inspect_digest:
         description: "Read-only verification of an existing image digest; skips all build/push steps"
         required: false
@@ -49,6 +53,7 @@ on:
       - "Containerfile"
 
 permissions:
+  actions: read
   contents: read
   packages: write
 
@@ -279,6 +284,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INSPECTION_RUN: ${{ inputs.inspection_run }}
           SOURCE_TAG: ${{ inputs.source_tag }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           SOURCE_DIGEST: ${{ inputs.promote_from }}
