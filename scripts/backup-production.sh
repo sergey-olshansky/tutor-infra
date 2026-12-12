@@ -2,6 +2,7 @@
 # Create a complete production backup. Finalize local retention ONLY after
 # the caller has uploaded and verified this archive in S3. No control host.
 set -Eeuo pipefail
+umask 077
 mode=create
 label=''
 backup_file=''
@@ -17,6 +18,7 @@ fi
 readonly compose_dir="${TUTOR_COMPOSE_DIR:-/srv/tutor/frappe_docker}"
 readonly site="${TUTOR_SITE:-learn.vladastay.ru}"
 readonly backups_dir="/home/frappe/frappe-bench/sites/$site/private/backups"
+readonly archive_dir="${TUTOR_BACKUP_ARCHIVE_DIR:-/tmp}"
 readonly lock_file="${TUTOR_BACKUP_LOCK_FILE:-/run/lock/lms-backup-production.lock}"
 exec 9>"$lock_file"
 flock -w 600 9 || { echo 'FAILED: production backup lock unavailable' >&2; exit 1; }
@@ -25,12 +27,10 @@ compose() {
     docker compose -f compose.yaml -f overrides/compose.mariadb.yaml \
         -f overrides/compose.redis.yaml -f overrides/compose.https.yaml "$@"
 }
-staging_dir=''
 archive_path=''
 metadata=''
 cleanup_on_exit() {
     local code=$?
-    [[ -z "$staging_dir" ]] || rm -rf -- "$staging_dir"
     if [[ "$code" -ne 0 && "$mode" == create ]]; then
         [[ -z "$archive_path" ]] || rm -f -- "$archive_path"
         [[ -z "$metadata" ]] || rm -f -- "$metadata"
@@ -38,46 +38,126 @@ cleanup_on_exit() {
 }
 trap cleanup_on_exit EXIT
 if [[ "$mode" == create ]]; then
-    # Stale staging archives are reproducible; production backup sets are not
-    # pruned until finalize is called after verified S3 upload.
-    find /tmp -maxdepth 1 -name 'lms-backup-*.tgz' -mmin +60 -delete 2>/dev/null || true
+    # Clean up abandoned transport archives separately from Frappe sets.
+    find "$archive_dir" -maxdepth 1 -name 'lms-backup-*.tgz' -mmin +60 -delete 2>/dev/null || true
+    started=$(date +%s)
     compose exec -T backend bench --site "$site" backup --with-files </dev/null 2>&1 | tail -2
     cid=$(compose ps -q backend)
     ts=$(date -u +%Y%m%dT%H%M%SZ)
     prefix=lms-backup; [[ -z "$label" ]] || prefix="$prefix-$label"
     backup_file="$prefix-$ts.tgz"
-    archive_path="/tmp/$backup_file"
+    archive_path="$archive_dir/$backup_file"
     metadata="$archive_path.retention.json"
-    staging_dir=$(mktemp -d /tmp/lms-backup-staging.XXXXXX)
-    backup_names=()
-    while IFS= read -r f; do
-        [[ -z "$f" ]] || backup_names+=("$f")
-    done < <(docker exec "$cid" ls -t "$backups_dir" | head -4)
-    [[ ${#backup_names[@]} == 4 ]] || { echo 'FAILED: expected four backup members' >&2; exit 1; }
-    for f in "${backup_names[@]}"; do
-        [[ "$f" != */* ]] || exit 1
-        docker cp "$cid:$backups_dir/$f" "$staging_dir/" 2>/dev/null
-        [[ -s "$staging_dir/$f" ]] || { echo 'FAILED: empty backup member' >&2; exit 1; }
-    done
-    (cd "$staging_dir" && sha256sum ./* > SHA256SUMS && sha256sum -c SHA256SUMS)
-    tar czf "$archive_path" -C "$staging_dir" .
+    # Keep only the final compressed archive on the host. Docker stdout is
+    # binary data, so keep diagnostics on stderr and propagate pipeline errors.
+    [[ ! -e "$archive_path" && ! -L "$archive_path" && ! -e "$metadata" && ! -L "$metadata" ]] || {
+        archive_path=''; metadata=''
+        echo 'FAILED: archive already exists' >&2
+        exit 1
+    }
+    set -C  # Do not overwrite another run's archive.
+    docker exec -i "$cid" python3 - "$backups_dir" "$site" "$started" <<'STREAM' | gzip -c > "$archive_path"
+import hashlib
+import io
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tarfile
+
+folder = Path(sys.argv[1])
+site = sys.argv[2].replace('.', '_')
+started = int(sys.argv[3])
+pattern = re.compile(
+    r'(\d{8}_\d{6})-' + re.escape(site)
+    + r'-(database\.sql\.gz|files\.tar(?:\.gz)?|private-files\.tar(?:\.gz)?|site_config_backup\.json)'
+)
+members = []
+for path in folder.iterdir():
+    match = pattern.fullmatch(path.name)
+    if match and path.lstat().st_mtime >= started:
+        members.append((match[1], match[2], path))
+if len(members) != 4 or len({stamp for stamp, _, _ in members}) != 1:
+    raise SystemExit('FAILED: expected one fresh backup set of four files')
+kinds = {suffix.removesuffix('.gz') for _, suffix, _ in members}
+if kinds != {'database.sql', 'files.tar', 'private-files.tar', 'site_config_backup.json'}:
+    raise SystemExit('FAILED: incomplete backup set')
+
+
+class HashingReader:
+    def __init__(self, source):
+        self.source = source
+        self.digest = hashlib.sha256()
+
+    def read(self, size):
+        block = self.source.read(size)
+        self.digest.update(block)
+        return block
+
+
+checks = []
+with tarfile.open(fileobj=sys.stdout.buffer, mode='w|', bufsize=256 * 1024) as archive:
+    for _, _, path in sorted(members):
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode) or not before.st_size:
+            raise SystemExit('FAILED: expected a non-empty regular file')
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as source:
+            info = tarfile.TarInfo(path.name)
+            info.size = before.st_size
+            info.mode = 0o600
+            info.mtime = int(before.st_mtime)
+            reader = HashingReader(source)
+            archive.addfile(info, reader)
+            after = path.lstat()
+            if (not os.path.samestat(before, os.fstat(source.fileno()))
+                    or not os.path.samestat(before, after)
+                    or before.st_ctime_ns != after.st_ctime_ns):
+                raise SystemExit('FAILED: backup member changed while streaming')
+            checks.append(f'{reader.digest.hexdigest()}  ./{path.name}\n')
+    manifest = ''.join(checks).encode()
+    info = tarfile.TarInfo('SHA256SUMS')
+    info.size = len(manifest)
+    info.mode = 0o600
+    archive.addfile(info, io.BytesIO(manifest))
+STREAM
     backup_sha256=$(sha256sum "$archive_path" | awk '{print $1}')
     backup_size=$(stat -c%s "$archive_path")
-    python3 - "$metadata" "$backup_sha256" "$site" "${backup_names[@]}" <<'MANIFEST'
-import json,os,re,sys
-names=sys.argv[4:]
-pattern=re.compile(r'^(\d{8}_\d{6})-'+re.escape(sys.argv[3].replace('.','_'))+r'-(database\.sql\.gz|files\.tar(?:\.gz)?|private-files\.tar(?:\.gz)?|site_config_backup\.json)$')
-matches=[pattern.fullmatch(n) for n in names]
-if len(names)!=4 or len(set(names))!=4 or not all(matches):raise SystemExit('FAILED: invalid backup members')
-if len({m[1] for m in matches})!=1:raise SystemExit('FAILED: mixed backup timestamps')
-kinds={'config' if m[2]=='site_config_backup.json' else 'database' if m[2]=='database.sql.gz' else 'private' if m[2].startswith('private-') else 'public' for m in matches}
-if kinds!={'database','public','private','config'}:raise SystemExit('FAILED: incomplete backup set')
-fd=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
-with os.fdopen(fd,'w') as f:json.dump({'sha256':sys.argv[2],'members':names},f)
+    # Read back the compressed stream without extracting any files. Verify
+    # the exact bytes that will be uploaded, including the gzip trailer.
+    python3 - "$archive_path" "$metadata" "$backup_sha256" <<'MANIFEST'
+import gzip
+import hashlib
+import json
+import sys
+import tarfile
+
+checks = {}
+with gzip.open(sys.argv[1], 'rb') as stream:
+    with tarfile.open(fileobj=stream, mode='r|', bufsize=256 * 1024) as archive:
+        for member in archive:
+            if not member.isfile() or not member.size or '/' in member.name or member.name in checks:
+                raise SystemExit('FAILED: invalid archive member')
+            source = archive.extractfile(member)
+            if member.name == 'SHA256SUMS':
+                expected = ''.join(f'{digest}  ./{name}\n' for name, digest in checks.items()).encode()
+                if len(checks) != 4 or source.read(len(expected) + 1) != expected or archive.next():
+                    raise SystemExit('FAILED: archive checksum verification failed')
+                break
+            digest = hashlib.sha256()
+            for block in iter(lambda: source.read(1024 * 1024), b''):
+                digest.update(block)
+            checks[member.name] = digest.hexdigest()
+        else:
+            raise SystemExit('FAILED: missing SHA256SUMS')
+    while stream.read(1024 * 1024):
+        pass
+with open(sys.argv[2], 'x') as metadata:
+    json.dump({'sha256': sys.argv[3], 'members': list(checks)}, metadata)
 MANIFEST
     printf 'BACKUP_FILE=%s\nBACKUP_SHA256=%s\nBACKUP_SIZE=%s\n' "$backup_file" "$backup_sha256" "$backup_size"
 else
-    archive_path="/tmp/$backup_file"
+    archive_path="$archive_dir/$backup_file"
     metadata="$archive_path.retention.json"
     cid=$(compose ps -q backend)
     # Validate the retained archive before allowing any local deletion.

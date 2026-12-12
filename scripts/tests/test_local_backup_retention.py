@@ -1,9 +1,10 @@
 """Filesystem regression tests for the production backup's embedded retention."""
-import json
+import hashlib
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -120,16 +121,26 @@ class LocalRetentionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn('removed 0 older files', result.stdout)
 
-    def integrated_backup(self, s3_failure=False, corrupt_archive=False):
+    def integrated_backup(self, s3_failure=False, corrupt_archive=False, fault=None, label="daily"):
         # Real Bash, tar and embedded Python; only external services/OS CLI
         # differences are replaced. This test does not certify flock semantics.
         old = self.make_set(OLD)
         current = self.make_set(CURRENT)
+        for name in old:
+            os.utime(self.root / name, (1, 1))
+        (self.root / current[2]).write_bytes(os.urandom(1100000))
+        if fault == 'symlink':
+            (self.root / current[1]).unlink()
+            (self.root / current[1]).symlink_to(self.root / old[1])
+        if fault == 'stale':
+            os.utime(self.root / current[1], (1, 1))
+        if fault == 'empty':
+            (self.root / current[2]).write_bytes(b'')
         bins = self.root / 'bin'
         bins.mkdir()
         stub = bins / 'stub'
         stub.write_text('''#!/usr/bin/env python3
-import json, os, pathlib, shutil, sys
+import os, pathlib, sys
 name=pathlib.Path(sys.argv[0]).name;a=sys.argv[1:]
 root=pathlib.Path(os.environ['FIXTURE_ROOT'])
 if name in ['find','flock']:sys.exit(0)
@@ -138,28 +149,42 @@ if name=='ssh':
  (root/'unexpected-ssh').touch();sys.exit(99)
 if name=='docker':
  if a[0]=='compose':
+  if 'ps' not in a:
+   for item in root.glob(os.environ['CURRENT_STAMP']+'-*'):
+    if os.environ.get('FAULT')=='stale' and item.name.endswith('-files.tar'):continue
+    os.utime(item,follow_symlinks=False)
   print('mock-cid' if 'ps' in a else 'bench backup complete');sys.exit(0)
  if a[0]=='cp':
-  shutil.copyfile(root/pathlib.Path(a[1]).name,pathlib.Path(a[2])/pathlib.Path(a[1]).name);sys.exit(0)
+  (root/'unexpected-copy').touch();sys.exit(99)
  if a[0]=='exec' and 'python3' in a:
-  (root/'retention-executed').touch()
   i=a.index('python3');args=a[i+1:];args[1]=str(root)
+  if len(args)==4:
+   if os.environ.get('FAULT')=='stream':
+    sys.stdout.buffer.write(b'partial data');sys.exit(1)
+   if os.environ.get('FAULT')=='truncated':
+    sys.stdout.buffer.write(b'truncated');sys.exit(0)
+  else:
+   (root/'retention-executed').touch()
   os.execv(sys.executable,[sys.executable,*args])
- if a[0]=='exec':
-  print('\\n'.join(json.loads(os.environ['CURRENT_NAMES'])));sys.exit(0)
 sys.exit(2)
 ''')
         stub.chmod(0o755)
         for name in ['docker', 'ssh', 'find', 'stat', 'flock']:
             (bins / name).symlink_to(stub)
-        script = self.root / 'backup-local-paths.sh'
-        script.write_text(SOURCE.replace('/tmp', str(self.root)))
         env = dict(os.environ, PATH=str(bins)+':'+os.environ['PATH'],
-                   FIXTURE_ROOT=str(self.root), CURRENT_NAMES=json.dumps(current),
+                   FIXTURE_ROOT=str(self.root), CURRENT_STAMP=CURRENT, FAULT=fault or '',
                    TUTOR_COMPOSE_DIR=str(self.root), TUTOR_SITE=SITE,
+                   TUTOR_BACKUP_ARCHIVE_DIR=str(self.root),
                    TUTOR_BACKUP_LOCK_FILE=str(self.root/'server.lock'))
-        result = subprocess.run(['bash', str(script), 'daily'],
+        result = subprocess.run(['bash', str(SCRIPT)] + ([label] if label else []),
                                 env=env, text=True, capture_output=True, timeout=20)
+        self.assertFalse((self.root/'unexpected-copy').exists())
+        if fault:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn('BACKUP_FILE=', result.stdout)
+            self.assertFalse(list(self.root.glob('lms-backup-*.tgz*')))
+            self.assertTrue(all((self.root / name).exists() for name in old + current))
+            return
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(list(self.root.glob('lms-backup-staging.*')))
         self.assertTrue(all((self.root / name).exists() for name in old + current))
@@ -168,13 +193,25 @@ sys.exit(2)
         archive_name=next(line.split('=',1)[1] for line in result.stdout.splitlines() if line.startswith('BACKUP_FILE='))
         archive=self.root/archive_name
         self.assertTrue(archive.is_file())
+        self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
+        self.assertIn('BACKUP_SHA256=' + hashlib.sha256(archive.read_bytes()).hexdigest(), result.stdout)
+        self.assertIn('BACKUP_SIZE=' + str(archive.stat().st_size), result.stdout)
+        self.assertTrue(archive_name.startswith('lms-backup-' + (label + '-' if label else '') + '20'))
+        with tarfile.open(archive, 'r:gz') as tar:
+            self.assertCountEqual(tar.getnames(), current + ['SHA256SUMS'])
+            expected = []
+            for name in current:
+                data = (self.root / name).read_bytes()
+                self.assertEqual(tar.extractfile(name).read(), data)
+                expected.append(f'{hashlib.sha256(data).hexdigest()}  ./{name}')
+            self.assertCountEqual(tar.extractfile('SHA256SUMS').read().decode().splitlines(), expected)
         if s3_failure:
             # The caller does not finalize after a failed upload: older valid
             # local sets must remain available for recovery/retry.
             return
         if corrupt_archive:
             with archive.open('ab') as f:f.write(b'corruption')
-        result = subprocess.run(['bash', str(script), 'finalize', archive_name],
+        result = subprocess.run(['bash', str(SCRIPT), 'finalize', archive_name],
                                 env=env, text=True, capture_output=True, timeout=20)
         if corrupt_archive:
             self.assertNotEqual(result.returncode, 0)
@@ -189,6 +226,27 @@ sys.exit(2)
 
     def test_full_script_prunes_only_after_explicit_s3_finalize(self):
         self.integrated_backup()
+
+    def test_preprod_clone_archive(self):
+        self.integrated_backup(label='fresh')
+
+    def test_release_archive(self):
+        self.integrated_backup(label='')
+
+    def test_failed_stream_removes_partial_output(self):
+        self.integrated_backup(fault='stream')
+
+    def test_truncated_stream_with_success_exit_is_rejected(self):
+        self.integrated_backup(fault='truncated')
+
+    def test_symlink_cannot_enter_stream(self):
+        self.integrated_backup(fault='symlink')
+
+    def test_stale_member_cannot_enter_stream(self):
+        self.integrated_backup(fault='stale')
+
+    def test_empty_member_cannot_enter_stream(self):
+        self.integrated_backup(fault='empty')
 
     def test_s3_failure_preserves_older_local_backups(self):
         self.integrated_backup(s3_failure=True)
