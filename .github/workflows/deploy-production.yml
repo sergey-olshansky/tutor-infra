@@ -16,6 +16,15 @@ on:
         description: "Номер задачи Vikunja (пусто = взять из preprod)"
         required: false
         type: string
+      expected_digest:
+        description: "Require the pulled image to match the accepted registry digest"
+        required: false
+        type: string
+      notify_telegram:
+        description: "Send the release notification to Telegram"
+        required: false
+        type: boolean
+        default: true
       dry_run:
         description: "Только префлайт, без выкладки (не входит в production)"
         required: false
@@ -208,6 +217,18 @@ jobs:
           docker --config "$TEMP" pull "ghcr.io/sergey-olshansky/tutor-learning:$TAG"
           REMOTE
 
+      - name: Check accepted image before switching
+        if: ${{ inputs.expected_digest != '' }}
+        env:
+          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          repo=ghcr.io/sergey-olshansky/tutor-learning
+          ssh -o BatchMode=yes root@${{ secrets.PROD_HOST }} \
+            "docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' '$repo:$IMAGE_TAG'" \
+            | grep -Fx "$repo@$EXPECTED_DIGEST"
+
       - name: Switch production to image
         env:
           PROD_SITE_SECRET: ${{ secrets.PROD_SITE_SECRET }}
@@ -380,7 +401,7 @@ jobs:
 
   report:
     name: Reports
-    needs: deploy
+    needs: [preflight, deploy]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
@@ -402,7 +423,7 @@ jobs:
           echo "Записано: $LINE"
 
       - name: Telegram notification
-        if: ${{ always() }}
+        if: ${{ always() && inputs.notify_telegram }}
         env:
           TG_TOKEN: ${{ secrets.RELEASE_TG_BOT_TOKEN }}
           TG_CHAT: ${{ secrets.RELEASE_TG_CHAT_ID }}
