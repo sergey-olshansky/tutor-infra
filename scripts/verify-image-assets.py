@@ -131,6 +131,39 @@ def verify_frontend(container, report, source_css=None):
                           "assets": assets, "waveAssertions": list(assertions), "dividerProfile": profile}
 
 
+def verify_local_image(image, inspected, mapping):
+    platform = mapping["platform"]
+    if inspected["Os"] != platform["os"] or inspected["Architecture"] != platform["architecture"]:
+        raise ValueError("Pulled image platform differs from registry manifest")
+    local_id = inspected["Id"]
+    expected = platform["configDigest"]
+    mapping["localId"] = local_id
+    print(f"Local image ID {local_id}, expected config {expected}, platform {platform['digest']}")
+    if local_id == expected:
+        return
+
+    # With the containerd store the ID can identify the index or platform
+    # manifest. Verify the actual config bytes from the local platform export.
+    if local_id not in (mapping["requestedDigest"], platform["digest"]):
+        raise ValueError("Local image ID matches neither manifest nor config")
+    config_path = "blobs/sha256/" + expected.removeprefix("sha256:")
+    command = ["docker", "image", "save", "--platform=linux/amd64", image]
+    found = False
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as export:
+        with tarfile.open(fileobj=export.stdout, mode="r|") as archive:
+            for member in archive:
+                if member.name.removeprefix("./") == config_path and member.isfile():
+                    config = archive.extractfile(member).read()
+                    if "sha256:" + digest(config) != expected:
+                        raise ValueError("Local image config bytes differ from registry manifest")
+                    found = True
+        while export.stdout.read(1024 * 1024):
+            pass
+        if export.wait() or not found:
+            raise ValueError("Could not verify local image config from platform export")
+    mapping["exportedConfigDigest"] = expected
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--digest", required=True)
@@ -169,12 +202,14 @@ def main():
     mapping["platform"] = {"os": "linux", "architecture": "amd64", "digest": platform_digest,
                            "configDigest": platform_manifest["config"]["digest"]}
     image_config = json.loads(subprocess.check_output(["docker", "image", "inspect", image]))[0]
-    if image_config["Id"] != mapping["platform"]["configDigest"] or image_config["Os"] != "linux" or image_config["Architecture"] != "amd64":
-        raise ValueError("Pulled image config/platform differs from registry manifest")
+    verify_local_image(image, image_config, mapping)
     container = subprocess.check_output(["docker", "create", "--network", "none", "--entrypoint", "/bin/true", image], text=True).strip()
     report = {"status": "VERIFIED", "image": image, "revision": args.sha, "checks": [], "digestMapping": mapping}
     try:
-        paths = ["lms/hooks.py", "lms/public/css/mytutor-login.css", "lms/public/js/mytutor-login.js",
+        paths = ["lms/hooks.py", "lms/lms/homework_api.py", "lms/lms/homework_service.py",
+                 "lms/lms/homework_attachments.py", "frontend/src/pages/HomeworkAssignmentDetail.vue",
+                 "frontend/src/components/HomeworkSolutionFiles.vue", "frontend/src/components/HomeworkPhotos.vue",
+                 "lms/translations/ru.csv", "lms/public/css/mytutor-login.css", "lms/public/js/mytutor-login.js",
                  "lms/public/css/mytutor-common.css", "frontend/src/styles/mytutor.css", "frontend/src/components/Quiz.vue",
                  "lms/public/js/mytutor-divider-motion.js", "frontend/src/components/Layouts/pages/desktop/DesktopLayout.vue"]
         for relative in paths:
